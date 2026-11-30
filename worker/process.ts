@@ -13,7 +13,7 @@ import { isCardio } from "../shared/equipment.ts";
 import type { OutboxEvent } from "../shared/events.ts";
 import * as schema from "../server/utils/schema.ts";
 
-const { exerciseAnalyses, exercises, outbox, personalRecords, routineExercises, sets, workouts } = schema;
+const { exerciseAnalyses, exercises, outbox, personalRecords, routineExercises, routines, sets, workouts } = schema;
 
 export type Db = NodePgDatabase<typeof schema>;
 export type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -36,9 +36,17 @@ export const jsonLog: Log = (level, msg, fields = {}) => {
   else console.error(line);
 };
 
-/** Recomputes one exercise's records and analysis from every finished set, replacing the old rows. */
-export async function recomputeExercise(tx: Tx, exerciseId: string): Promise<void> {
-  // Serialises concurrent recomputes of the same exercise; plain reads are not blocked.
+/** One user's exercise: analyses and records are per user, since exercises can be shared. */
+export interface Target {
+  userId: string;
+  exerciseId: string;
+}
+
+/** Recomputes one user's records and analysis for an exercise from every finished set, replacing the old rows. */
+export async function recomputeExercise(tx: Tx, { userId, exerciseId }: Target): Promise<void> {
+  const mine = and(eq(personalRecords.userId, userId), eq(personalRecords.exerciseId, exerciseId));
+  const myAnalysis = and(eq(exerciseAnalyses.userId, userId), eq(exerciseAnalyses.exerciseId, exerciseId));
+  // Serialises concurrent recomputes of the same exercise (across users too); plain reads are not blocked.
   const [exercise] = await tx
     .select({ id: exercises.id, type: exercises.type })
     .from(exercises)
@@ -47,8 +55,8 @@ export async function recomputeExercise(tx: Tx, exerciseId: string): Promise<voi
   if (!exercise) return; // deleted: its derived rows went with it (ON DELETE CASCADE)
   if (isCardio(exercise.type)) {
     // No PRs or targets for cardio; clears rows left over if its type was changed.
-    await tx.delete(personalRecords).where(eq(personalRecords.exerciseId, exerciseId));
-    await tx.delete(exerciseAnalyses).where(eq(exerciseAnalyses.exerciseId, exerciseId));
+    await tx.delete(personalRecords).where(mine);
+    await tx.delete(exerciseAnalyses).where(myAnalysis);
     return;
   }
 
@@ -64,12 +72,19 @@ export async function recomputeExercise(tx: Tx, exerciseId: string): Promise<voi
     })
     .from(sets)
     .leftJoin(workouts, eq(sets.workoutId, workouts.id))
-    .where(and(eq(sets.exerciseId, exerciseId), or(isNull(sets.workoutId), isNotNull(workouts.endedAt))));
+    .where(
+      and(
+        eq(sets.userId, userId),
+        eq(sets.exerciseId, exerciseId),
+        or(isNull(sets.workoutId), isNotNull(workouts.endedAt)),
+      ),
+    );
 
   const targets = await tx
     .select({ routineId: routineExercises.routineId, targetReps: routineExercises.targetReps })
     .from(routineExercises)
-    .where(eq(routineExercises.exerciseId, exerciseId))
+    .innerJoin(routines, eq(routineExercises.routineId, routines.id))
+    .where(and(eq(routines.userId, userId), eq(routineExercises.exerciseId, exerciseId)))
     .orderBy(asc(routineExercises.position));
   const routineTargetReps = new Map<string, number | null>();
   for (const row of targets) {
@@ -78,11 +93,12 @@ export async function recomputeExercise(tx: Tx, exerciseId: string): Promise<voi
 
   const { analysis, records } = analyseExercise({ equipment: exercise.type, sets: rows, routineTargetReps });
 
-  await tx.delete(personalRecords).where(eq(personalRecords.exerciseId, exerciseId));
-  await tx.delete(exerciseAnalyses).where(eq(exerciseAnalyses.exerciseId, exerciseId));
+  await tx.delete(personalRecords).where(mine);
+  await tx.delete(exerciseAnalyses).where(myAnalysis);
   if (!analysis.sessions) return;
 
   await tx.insert(exerciseAnalyses).values({
+    userId,
     exerciseId,
     mode: analysis.mode,
     sessions: analysis.sessions,
@@ -99,6 +115,7 @@ export async function recomputeExercise(tx: Tx, exerciseId: string): Promise<voi
   if (records.length) {
     await tx.insert(personalRecords).values(
       records.map((record) => ({
+        userId,
         exerciseId,
         setId: record.setId,
         kind: record.kind,
@@ -111,36 +128,45 @@ export async function recomputeExercise(tx: Tx, exerciseId: string): Promise<voi
   }
 }
 
-/** The exercises an event asks to recompute, resolved against current data. */
-async function affectedExercises(tx: Tx, row: OutboxRow): Promise<string[]> {
+/** The (user, exercise) pairs an event asks to recompute, resolved against current data. */
+async function affectedExercises(tx: Tx, row: OutboxRow): Promise<Target[]> {
   const event = { kind: row.kind, payload: row.payload } as OutboxEvent;
   switch (event.kind) {
     case "workout_finished": {
       const { workoutId } = event.payload ?? {};
       if (typeof workoutId !== "string" || !UUID.test(workoutId)) throw new Error("workout_finished: bad workoutId");
       // A workout deleted since then has no sets; its deletion wrote its own event.
-      const found = await tx
-        .selectDistinct({ exerciseId: sets.exerciseId })
+      return tx
+        .selectDistinct({ userId: sets.userId, exerciseId: sets.exerciseId })
         .from(sets)
         .where(eq(sets.workoutId, workoutId));
-      return found.map((r) => r.exerciseId);
     }
     case "history_changed": {
-      const ids = event.payload?.exerciseIds;
+      const { userId, exerciseIds: ids } = event.payload ?? {};
+      // Events from before multi-user have no userId; they dead-letter and the replay covers them.
+      if (typeof userId !== "string" || !userId) throw new Error("history_changed: bad userId");
       if (!Array.isArray(ids) || !ids.every((id) => typeof id === "string" && UUID.test(id))) {
         throw new Error("history_changed: bad exerciseIds");
       }
-      return ids;
+      return ids.map((exerciseId) => ({ userId, exerciseId }));
     }
     default:
       throw new Error(`unknown event kind: ${row.kind}`);
   }
 }
 
+/**
+ * Deduplicated and sorted by exercise, so two workers locking overlapping exercise rows always
+ * lock them in the same order.
+ */
+export function sortTargets(targets: Target[]): Target[] {
+  const unique = new Map(targets.map((t) => [`${t.exerciseId} ${t.userId}`, t]));
+  return [...unique.keys()].sort().map((key) => unique.get(key)!);
+}
+
 export async function handleEvent(tx: Tx, row: OutboxRow): Promise<void> {
-  // Sorted, so two workers locking overlapping exercises always lock in the same order.
-  const ids = [...new Set(await affectedExercises(tx, row))].sort();
-  for (const id of ids) await recomputeExercise(tx, id);
+  const targets = await affectedExercises(tx, row);
+  for (const target of sortTargets(targets)) await recomputeExercise(tx, target);
 }
 
 export interface BatchOptions {
@@ -224,9 +250,9 @@ export async function drain(db: Db, options: BatchOptions = {}): Promise<BatchRe
 export async function replayAll(db: Db): Promise<number> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`truncate ${personalRecords}, ${exerciseAnalyses}`);
-    const ids = await tx.select({ id: exercises.id }).from(exercises).orderBy(asc(exercises.id));
-    for (const { id } of ids) await recomputeExercise(tx, id);
-    return ids.length;
+    const targets = await tx.selectDistinct({ userId: sets.userId, exerciseId: sets.exerciseId }).from(sets);
+    for (const target of sortTargets(targets)) await recomputeExercise(tx, target);
+    return targets.length;
   });
 }
 

@@ -3,7 +3,7 @@ import { lastFinishedSession } from "~~/shared/analysis";
 
 /** The sets of this exercise's most recent finished session, oldest first; the current one is skipped. */
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
   const id = getRouterParam(event, "id");
   if (!isUuid(id)) {
     throw createError({ statusCode: 400, statusMessage: "Invalid exercise id" });
@@ -23,7 +23,7 @@ export default defineEventHandler(async (event) => {
     })
     .from(sets)
     .leftJoin(workouts, eq(sets.workoutId, workouts.id))
-    .where(and(eq(sets.exerciseId, id), or(isNull(sets.workoutId), isNotNull(workouts.endedAt))))
+    .where(and(eq(sets.userId, user.id), eq(sets.exerciseId, id), or(isNull(sets.workoutId), isNotNull(workouts.endedAt))))
     .orderBy(desc(sets.performedAt))
     .limit(100);
 

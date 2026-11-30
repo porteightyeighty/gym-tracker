@@ -34,10 +34,15 @@ plus a small analysis worker, sharing one database.
 
 ## Decisions
 
-**Single-user, on purpose.** There is no `user_id` on any data table and signup is disabled; the
-seed script is the only way to create an account. That keeps every query free of a tenant filter.
-The cost is known: going multi-user means a migration, a backfill on `exercises`, `sets` and
-`body_weights`, and a filter added to every query.
+**A few users, separated in the app.** It started single-user and now serves a couple of friends.
+Routines, workouts, sets and body weights carry a `user_id`, and every route filters on the
+session's user; a row that belongs to someone else is a 404, the same as a missing one. Exercises
+are shared (the seed list, `user_id` null) or custom to one user, so analyses and PRs are keyed by
+(user, exercise). Sign-up needs a shared invite code (`INVITE_CODE`; unset closes sign-up).
+Isolation is enforced in application code, not Postgres row-level security: RLS would need a
+non-owner database role and a per-request `set_config` inside a transaction on every route, which
+is too much for a handful of trusted users. An integration test checks that one user can't read or
+change another's rows. Add RLS if the user base grows past people I know.
 
 **Store UTC, group in the user's timezone.** Timestamps are `timestamptz` in UTC. Grouping by UTC
 date put late-evening sets on the wrong day, so the client sends its timezone and `/api/stats`
@@ -108,7 +113,6 @@ to the SQL they produce.
 
 | Idea | Why not |
 |------|---------|
-| Multi-user | See above; not needed for a personal log. |
 | kg/lb toggle | Needs a display layer everywhere and a stored unit per user. |
 | Offline / PWA | The app is used online; no requirement yet. |
 | Wearable import | External API work. CSV export covers the manual case. |
@@ -116,7 +120,6 @@ to the SQL they produce.
 
 ### Known gaps
 
-- No password reset. Re-running the seed with a new password is the recovery path.
 - Bodyweight exercises count as zero volume. Weigh-ins are logged but not applied per set.
 - Per-exercise history is capped at 1,000 sets and the streak at 366 training days, each to keep
   the query to one round trip.
@@ -131,13 +134,15 @@ Needs Node 24+ and a Postgres database.
 
 ```sh
 npm install
-cp .env.example .env    # DATABASE_URL, BETTER_AUTH_SECRET, BETTER_AUTH_URL
+cp .env.example .env    # DATABASE_URL, BETTER_AUTH_SECRET, BETTER_AUTH_URL, INVITE_CODE
 npm run db:migrate
 SEED_EMAIL=you@example.com SEED_PASSWORD=at-least-8-chars npm run seed
 npm run dev
 ```
 
-The seed is idempotent; re-run it with a different password to reset the login.
+The seed is idempotent; re-run it with a different password to reset a login. Others sign up at
+`/login` with the invite code. Password reset emails go through Resend (`RESEND_API_KEY`,
+`EMAIL_FROM`); without a key the reset link is printed to the server log.
 
 | Command | |
 |---------|---|
@@ -156,7 +161,8 @@ in the same region.
 
 - Variables: `BETTER_AUTH_SECRET` (`openssl rand -base64 32`), `BETTER_AUTH_URL` (the public
   https URL, no trailing slash; a mismatch shows up as a login that bounces straight back), and
-  `SEED_EMAIL` / `SEED_PASSWORD`.
+  `SEED_EMAIL` / `SEED_PASSWORD`, `INVITE_CODE`, and `RESEND_API_KEY` / `EMAIL_FROM` for password
+  reset (the sending domain must be verified in Resend).
 - Pre-deploy command: `npm run db:migrate && npm run seed`.
 - Healthcheck path: `/login`.
 

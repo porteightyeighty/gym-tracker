@@ -1,7 +1,7 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
   const id = getRouterParam(event, "id");
   if (!isUuid(id)) {
     throw createError({ statusCode: 400, statusMessage: "Invalid exercise id" });
@@ -16,7 +16,7 @@ export default defineEventHandler(async (event) => {
       performedAt: sets.performedAt,
     })
     .from(sets)
-    .where(eq(sets.exerciseId, id))
+    .where(and(eq(sets.userId, user.id), eq(sets.exerciseId, id)))
     .orderBy(desc(sets.performedAt))
     .limit(1);
 

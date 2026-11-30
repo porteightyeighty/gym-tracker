@@ -1,4 +1,4 @@
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
-  return { items: await listRoutines() };
+  const { user } = await requireSession(event);
+  return { items: await listRoutines(user.id) };
 });

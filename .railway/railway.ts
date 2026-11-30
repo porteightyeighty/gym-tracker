@@ -46,6 +46,9 @@ export default defineRailway(() => {
       BETTER_AUTH_SECRET: preserve(),
       SEED_EMAIL: preserve(),
       SEED_PASSWORD: preserve(),
+      INVITE_CODE: preserve(),
+      RESEND_API_KEY: preserve(),
+      EMAIL_FROM: "Gym tracker <noreply@mattport.com>",
     },
   });
 

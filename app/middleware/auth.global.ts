@@ -5,7 +5,7 @@ export default defineNuxtRouteMiddleware(async (to) => {
   const session = useState<unknown>("session", () => null);
   const checked = useState("session-checked", () => false);
 
-  if (to.path === "/login") {
+  if (["/login", "/forgot-password", "/reset-password"].includes(to.path)) {
     session.value = null;
     checked.value = false;
     return;

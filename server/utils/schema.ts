@@ -8,8 +8,10 @@ import {
   text,
   timestamp,
   uniqueIndex,
+  primaryKey,
   uuid,
 } from "drizzle-orm/pg-core";
+import { sql } from "drizzle-orm";
 
 export const user = pgTable("user", {
   id: text("id").primaryKey(),
@@ -61,19 +63,38 @@ export const verification = pgTable("verification", {
   updatedAt: timestamp("updated_at").notNull().defaultNow(),
 });
 
-export const exercises = pgTable("exercises", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  name: text("name").notNull().unique(),
-  type: text("type").notNull(),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+const owner = () =>
+  text("user_id")
+    .notNull()
+    .references(() => user.id, { onDelete: "cascade" });
 
-export const routines = pgTable("routines", {
-  id: uuid("id").primaryKey().defaultRandom(),
-  name: text("name").notNull(),
-  notes: text("notes"),
-  createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
-});
+/** Shared exercises have no owner and are visible to everyone; custom ones belong to one user. */
+export const exercises = pgTable(
+  "exercises",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: text("user_id").references(() => user.id, { onDelete: "cascade" }),
+    name: text("name").notNull(),
+    type: text("type").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("exercises_shared_name_idx").on(t.name).where(sql`${t.userId} is null`),
+    uniqueIndex("exercises_user_name_idx").on(t.userId, t.name).where(sql`${t.userId} is not null`),
+  ],
+);
+
+export const routines = pgTable(
+  "routines",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    userId: owner(),
+    name: text("name").notNull(),
+    notes: text("notes"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("routines_user_idx").on(t.userId)],
+);
 
 export const routineExercises = pgTable(
   "routine_exercises",
@@ -97,19 +118,21 @@ export const workouts = pgTable(
   "workouts",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    userId: owner(),
     routineId: uuid("routine_id").references(() => routines.id, { onDelete: "set null" }),
     startedAt: timestamp("started_at", { withTimezone: true }).notNull(),
     endedAt: timestamp("ended_at", { withTimezone: true }),
     notes: text("notes"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("workouts_started_at_idx").on(t.startedAt), index("workouts_routine_id_idx").on(t.routineId)],
+  (t) => [index("workouts_user_started_at_idx").on(t.userId, t.startedAt), index("workouts_routine_id_idx").on(t.routineId)],
 );
 
 export const sets = pgTable(
   "sets",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    userId: owner(),
     exerciseId: uuid("exercise_id")
       .notNull()
       .references(() => exercises.id, { onDelete: "cascade" }),
@@ -124,18 +147,19 @@ export const sets = pgTable(
     distanceKm: numeric("distance_km", { precision: 7, scale: 2 }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("sets_performed_at_idx").on(t.performedAt), index("sets_workout_id_idx").on(t.workoutId)],
+  (t) => [index("sets_user_performed_at_idx").on(t.userId, t.performedAt), index("sets_workout_id_idx").on(t.workoutId)],
 );
 
 export const bodyWeights = pgTable(
   "body_weights",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    userId: owner(),
     weightKg: numeric("weight_kg", { precision: 6, scale: 2 }).notNull(),
     measuredAt: timestamp("measured_at", { withTimezone: true }).notNull(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index("body_weights_measured_at_idx").on(t.measuredAt)],
+  (t) => [index("body_weights_user_measured_at_idx").on(t.userId, t.measuredAt)],
 );
 
 /**
@@ -159,30 +183,36 @@ export const outbox = pgTable(
 );
 
 /** Derived from sets by the worker; safe to truncate and rebuild with `npm run analyses:replay`. */
-export const exerciseAnalyses = pgTable("exercise_analyses", {
-  exerciseId: uuid("exercise_id")
-    .primaryKey()
-    .references(() => exercises.id, { onDelete: "cascade" }),
-  /** "load" scores sessions by best e1RM in kg; "reps" (every working set at 0 kg) by most reps. */
-  mode: text("mode").notNull(),
-  sessions: integer("sessions").notNull(),
-  bestValue: numeric("best_value", { precision: 8, scale: 2 }),
-  sessionsSinceBest: integer("sessions_since_best").notNull(),
-  plateau: boolean("plateau").notNull(),
-  targetWeightKg: numeric("target_weight_kg", { precision: 6, scale: 2 }),
-  targetReps: integer("target_reps"),
-  repRangeLow: integer("rep_range_low"),
-  repRangeHigh: integer("rep_range_high"),
-  targetReason: text("target_reason"),
-  lastSessionAt: timestamp("last_session_at", { withTimezone: true }),
-  computedAt: timestamp("computed_at", { withTimezone: true }).notNull().defaultNow(),
-});
+export const exerciseAnalyses = pgTable(
+  "exercise_analyses",
+  {
+    userId: owner(),
+    exerciseId: uuid("exercise_id")
+      .notNull()
+      .references(() => exercises.id, { onDelete: "cascade" }),
+    /** "load" scores sessions by best e1RM in kg; "reps" (every working set at 0 kg) by most reps. */
+    mode: text("mode").notNull(),
+    sessions: integer("sessions").notNull(),
+    bestValue: numeric("best_value", { precision: 8, scale: 2 }),
+    sessionsSinceBest: integer("sessions_since_best").notNull(),
+    plateau: boolean("plateau").notNull(),
+    targetWeightKg: numeric("target_weight_kg", { precision: 6, scale: 2 }),
+    targetReps: integer("target_reps"),
+    repRangeLow: integer("rep_range_low"),
+    repRangeHigh: integer("rep_range_high"),
+    targetReason: text("target_reason"),
+    lastSessionAt: timestamp("last_session_at", { withTimezone: true }),
+    computedAt: timestamp("computed_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [primaryKey({ columns: [t.userId, t.exerciseId] })],
+);
 
 /** One row per set that beat every earlier session at the time it was performed. */
 export const personalRecords = pgTable(
   "personal_records",
   {
     id: uuid("id").primaryKey().defaultRandom(),
+    userId: owner(),
     exerciseId: uuid("exercise_id")
       .notNull()
       .references(() => exercises.id, { onDelete: "cascade" }),
@@ -198,6 +228,6 @@ export const personalRecords = pgTable(
   },
   (t) => [
     uniqueIndex("personal_records_set_kind_idx").on(t.setId, t.kind),
-    index("personal_records_exercise_idx").on(t.exerciseId),
+    index("personal_records_user_exercise_idx").on(t.userId, t.exerciseId),
   ],
 );

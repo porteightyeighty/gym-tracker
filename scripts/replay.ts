@@ -9,5 +9,5 @@ if (!process.env.DATABASE_URL) {
 
 const db = drizzle(process.env.DATABASE_URL, { schema });
 const count = await replayAll(db);
-console.log(`analyses rebuilt for ${count} exercises`);
+console.log(`analyses rebuilt for ${count} user exercises`);
 await db.$client.end();

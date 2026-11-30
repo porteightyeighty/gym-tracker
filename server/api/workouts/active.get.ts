@@ -1,4 +1,4 @@
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
-  return findActiveWorkout();
+  const { user } = await requireSession(event);
+  return findActiveWorkout(user.id);
 });

@@ -20,7 +20,7 @@ function isTimeZone(value: string): boolean {
 }
 
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
   const query = getQuery(event);
 
   const to = queryDate(query.to, new Date());
@@ -30,7 +30,7 @@ export default defineEventHandler(async (event) => {
   const tz = typeof query.tz === "string" && query.tz ? query.tz : "UTC";
   if (!isTimeZone(tz)) throw createError({ statusCode: 400, statusMessage: "Invalid timezone" });
 
-  const range = and(gte(sets.performedAt, from), lt(sets.performedAt, to));
+  const range = and(eq(sets.userId, user.id), gte(sets.performedAt, from), lt(sets.performedAt, to));
 
   const week = sql<string>`to_char(date_trunc('week', ${sets.performedAt} AT TIME ZONE ${tz}), 'YYYY-MM-DD')`;
   const localDay = sql<string>`to_char(${sets.performedAt} AT TIME ZONE ${tz}, 'YYYY-MM-DD')`;
@@ -57,7 +57,7 @@ export default defineEventHandler(async (event) => {
     db
       .select({ day: localDay })
       .from(sets)
-      .where(lt(sets.performedAt, to))
+      .where(and(eq(sets.userId, user.id), lt(sets.performedAt, to)))
       .groupBy(sql`1`)
       .orderBy(sql`1 desc`)
       .limit(366), // shortcut: streak sees at most the last 366 training days

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
+import { and, asc, desc, eq, exists, inArray, isNotNull, sql } from "drizzle-orm";
 import type { RoutineInput } from "./routineInput.ts";
 
 export interface RoutineExerciseRow {
@@ -19,10 +19,11 @@ export interface RoutineRow {
   exercises: RoutineExerciseRow[];
 }
 
-export async function listRoutines(): Promise<RoutineRow[]> {
+export async function listRoutines(userId: string): Promise<RoutineRow[]> {
   const routineRows = await db
     .select({ id: routines.id, name: routines.name, notes: routines.notes })
     .from(routines)
+    .where(eq(routines.userId, userId))
     .orderBy(asc(routines.name));
 
   const exerciseRows = await db
@@ -39,6 +40,8 @@ export async function listRoutines(): Promise<RoutineRow[]> {
     })
     .from(routineExercises)
     .innerJoin(exercises, eq(routineExercises.exerciseId, exercises.id))
+    .innerJoin(routines, eq(routineExercises.routineId, routines.id))
+    .where(eq(routines.userId, userId))
     .orderBy(asc(routineExercises.position));
 
   const byRoutine = new Map<string, RoutineExerciseRow[]>();
@@ -65,11 +68,23 @@ function exerciseValues(routineId: string, input: RoutineInput) {
   }));
 }
 
-export async function createRoutine(input: RoutineInput) {
+/** Routines may only use shared exercises and the user's own. */
+async function assertExercisesVisible(tx: Tx, userId: string, input: RoutineInput) {
+  const ids = [...new Set(input.exercises.map((row) => row.exerciseId))];
+  if (!ids.length) return;
+  const found = await tx
+    .select({ id: exercises.id })
+    .from(exercises)
+    .where(and(inArray(exercises.id, ids), visibleExercise(userId)));
+  if (found.length !== ids.length) throw createError({ statusCode: 400, statusMessage: "Unknown exercise" });
+}
+
+export async function createRoutine(userId: string, input: RoutineInput) {
   return db.transaction(async (tx) => {
+    await assertExercisesVisible(tx, userId, input);
     const [routine] = await tx
       .insert(routines)
-      .values({ name: input.name, notes: input.notes })
+      .values({ userId, name: input.name, notes: input.notes })
       .returning();
     if (!routine) throw createError({ statusCode: 500, statusMessage: "Could not create routine" });
     if (input.exercises.length) {
@@ -79,21 +94,22 @@ export async function createRoutine(input: RoutineInput) {
   });
 }
 
-export async function replaceRoutine(id: string, input: RoutineInput) {
+export async function replaceRoutine(id: string, userId: string, input: RoutineInput) {
   return db.transaction(async (tx) => {
     const [routine] = await tx
       .update(routines)
       .set({ name: input.name, notes: input.notes })
-      .where(eq(routines.id, id))
+      .where(and(eq(routines.id, id), eq(routines.userId, userId)))
       .returning();
     if (!routine) return null;
+    await assertExercisesVisible(tx, userId, input);
 
     // Target reps set the rep range for sessions from this routine, so analyses can change.
     const previous = await tx
       .select({ exerciseId: routineExercises.exerciseId })
       .from(routineExercises)
       .where(eq(routineExercises.routineId, id));
-    await enqueueHistoryChanged(tx, [
+    await enqueueHistoryChanged(tx, userId, [
       ...previous.map((row) => row.exerciseId),
       ...input.exercises.map((row) => row.exerciseId),
     ]);
@@ -106,7 +122,7 @@ export async function replaceRoutine(id: string, input: RoutineInput) {
   });
 }
 
-export async function findLastWorkout(routineId?: string) {
+export async function findLastWorkout(userId: string, routineId?: string) {
   // An ended workout with no sets (started, then finished by mistake) must not shadow a real session.
   const hasSets = exists(db.select({ one: sql`1` }).from(sets).where(eq(sets.workoutId, workouts.id)));
 
@@ -114,7 +130,7 @@ export async function findLastWorkout(routineId?: string) {
     const [byRoutine] = await db
       .select()
       .from(workouts)
-      .where(and(eq(workouts.routineId, routineId), isNotNull(workouts.endedAt), hasSets))
+      .where(and(eq(workouts.userId, userId), eq(workouts.routineId, routineId), isNotNull(workouts.endedAt), hasSets))
       .orderBy(desc(workouts.startedAt))
       .limit(1);
     if (byRoutine) return byRoutine;
@@ -123,7 +139,7 @@ export async function findLastWorkout(routineId?: string) {
   const [latest] = await db
     .select()
     .from(workouts)
-    .where(and(isNotNull(workouts.endedAt), hasSets))
+    .where(and(eq(workouts.userId, userId), isNotNull(workouts.endedAt), hasSets))
     .orderBy(desc(workouts.startedAt))
     .limit(1);
   return latest ?? null;

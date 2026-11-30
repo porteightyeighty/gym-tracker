@@ -3,7 +3,7 @@ import { toCsv } from "~~/shared/csv";
 import { e1rm } from "~~/shared/progress";
 
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
 
   const rows = await db
     .select({
@@ -21,6 +21,7 @@ export default defineEventHandler(async (event) => {
     .from(sets)
     .innerJoin(exercises, eq(sets.exerciseId, exercises.id))
     .leftJoin(workouts, eq(sets.workoutId, workouts.id))
+    .where(eq(sets.userId, user.id))
     .orderBy(asc(sets.performedAt), asc(sets.createdAt));
 
   const csv = toCsv(

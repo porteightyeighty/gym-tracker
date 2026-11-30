@@ -11,9 +11,9 @@ export async function enqueue<E extends OutboxEvent>(tx: Tx, kind: E["kind"], pa
   await tx.insert(outbox).values({ kind, payload });
 }
 
-export async function enqueueHistoryChanged(tx: Tx, exerciseIds: Iterable<string>) {
+export async function enqueueHistoryChanged(tx: Tx, userId: string, exerciseIds: Iterable<string>) {
   const ids = [...new Set(exerciseIds)].sort();
-  if (ids.length) await enqueue(tx, "history_changed", { exerciseIds: ids });
+  if (ids.length) await enqueue(tx, "history_changed", { userId, exerciseIds: ids });
 }
 
 /** Distinct exercises logged in a workout. */

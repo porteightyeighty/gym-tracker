@@ -2,14 +2,14 @@ import { asc, eq } from "drizzle-orm";
 import { summariseSession } from "~~/shared/routines";
 
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
   const query = getQuery(event);
   const routineId = query.routineId ? String(query.routineId) : undefined;
   if (routineId && !isUuid(routineId)) {
     throw createError({ statusCode: 400, statusMessage: "Invalid routine id" });
   }
 
-  const workout = await findLastWorkout(routineId);
+  const workout = await findLastWorkout(user.id, routineId);
   if (!workout) return { workoutId: null, startedAt: null, exercises: [] };
 
   const rows = await db

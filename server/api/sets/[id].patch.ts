@@ -1,15 +1,15 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
   const id = getRouterParam(event, "id");
   if (!isUuid(id)) {
     throw createError({ statusCode: 400, statusMessage: "Invalid set id" });
   }
 
   const input = parseSetInput(await readBody(event));
-  await assertSetMatchesExercise(input);
-  if (input.workoutId) await assertWorkoutOpen(input.workoutId);
+  await assertSetMatchesExercise(input, user.id);
+  if (input.workoutId) await assertWorkoutOpen(input.workoutId, user.id);
 
   try {
     return await db.transaction(async (tx) => {
@@ -17,13 +17,13 @@ export default defineEventHandler(async (event) => {
         .select({ exerciseId: sets.exerciseId, workoutId: sets.workoutId, endedAt: workouts.endedAt })
         .from(sets)
         .leftJoin(workouts, eq(sets.workoutId, workouts.id))
-        .where(eq(sets.id, id))
+        .where(and(eq(sets.id, id), eq(sets.userId, user.id)))
         .for("update", { of: sets });
       if (!existing) throw createError({ statusCode: 404, statusMessage: "Set not found" });
 
       // A set in finished history (or in no workout) feeds the analyses of its old and new exercise.
       if (!existing.workoutId || existing.endedAt) {
-        await enqueueHistoryChanged(tx, [existing.exerciseId, input.exerciseId]);
+        await enqueueHistoryChanged(tx, user.id, [existing.exerciseId, input.exerciseId]);
       }
       const [row] = await tx.update(sets).set(input).where(eq(sets.id, id)).returning();
       return row;

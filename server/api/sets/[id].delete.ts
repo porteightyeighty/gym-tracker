@@ -1,7 +1,7 @@
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
   const id = getRouterParam(event, "id");
   if (!isUuid(id)) {
     throw createError({ statusCode: 400, statusMessage: "Invalid set id" });
@@ -10,7 +10,7 @@ export default defineEventHandler(async (event) => {
   await db.transaction(async (tx) => {
     const [deleted] = await tx
       .delete(sets)
-      .where(eq(sets.id, id))
+      .where(and(eq(sets.id, id), eq(sets.userId, user.id)))
       .returning({ exerciseId: sets.exerciseId, workoutId: sets.workoutId });
     if (!deleted) return;
 
@@ -22,7 +22,7 @@ export default defineEventHandler(async (event) => {
         .where(eq(workouts.id, deleted.workoutId));
       inHistory = Boolean(workout?.endedAt);
     }
-    if (inHistory) await enqueueHistoryChanged(tx, [deleted.exerciseId]);
+    if (inHistory) await enqueueHistoryChanged(tx, user.id, [deleted.exerciseId]);
   });
   return { ok: true };
 });

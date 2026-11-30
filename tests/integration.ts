@@ -32,12 +32,14 @@ if (url === process.env.DATABASE_URL || !/test/i.test(new URL(url).pathname)) {
 
 const EMAIL = "test@example.com";
 const PASSWORD = "integration-password";
+const INVITE = "let-me-in";
 const db = drizzle(url, { schema });
 const quiet = { log: () => {} };
 
 let server: ChildProcess;
 let base = "";
 let cookie = "";
+let userId = "";
 let bench = "";
 let pullUp = "";
 
@@ -54,10 +56,13 @@ function run(cmd: string, args: string[], env: Record<string, string>) {
   return once(child, "exit").then(([code]) => assert.equal(code, 0, `${args.join(" ")} failed`));
 }
 
-async function api<T = any>(path: string, init: { method?: string; body?: unknown } = {}): Promise<{ status: number; body: T }> {
+async function api<T = any>(
+  path: string,
+  init: { method?: string; body?: unknown; as?: string } = {},
+): Promise<{ status: number; body: T }> {
   const res = await fetch(base + path, {
     method: init.method ?? "GET",
-    headers: { cookie, origin: base, "content-type": "application/json" },
+    headers: { cookie: init.as ?? cookie, origin: base, "content-type": "application/json" },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
   });
   const text = await res.text();
@@ -73,15 +78,16 @@ async function outboxCount(kind?: string): Promise<number> {
 }
 
 /** Logs a finished session at `day` (days ago) and returns its set ids. */
-async function session(daysAgo: number, exerciseId: string, rows: [weightKg: number, reps: number][]) {
+async function session(daysAgo: number, exerciseId: string, rows: [weightKg: number, reps: number][], as?: string) {
   const start = new Date(Date.now() - daysAgo * 86_400_000);
-  const workout = await api("/api/workouts", { method: "POST", body: { startedAt: start.toISOString() } });
+  const workout = await api("/api/workouts", { method: "POST", body: { startedAt: start.toISOString() }, as });
   assert.equal(workout.status, 200);
   const ids: string[] = [];
   for (const [i, [weightKg, reps]] of rows.entries()) {
     const res = await api("/api/sets", {
       method: "POST",
       body: { exerciseId, weightKg, reps, performedAt: new Date(start.getTime() + (i + 1) * 120_000).toISOString() },
+      as,
     });
     assert.equal(res.status, 200);
     ids.push(res.body.id);
@@ -89,6 +95,7 @@ async function session(daysAgo: number, exerciseId: string, rows: [weightKg: num
   const done = await api(`/api/workouts/${workout.body.id}`, {
     method: "PATCH",
     body: { endedAt: new Date(start.getTime() + 3_600_000).toISOString() },
+    as,
   });
   assert.equal(done.status, 200);
   return { workoutId: workout.body.id as string, setIds: ids };
@@ -96,7 +103,7 @@ async function session(daysAgo: number, exerciseId: string, rows: [weightKg: num
 
 /** Derived state minus ids and timestamps that legitimately differ between runs. */
 async function snapshot() {
-  const analyses = await db.select().from(exerciseAnalyses).orderBy(asc(exerciseAnalyses.exerciseId));
+  const analyses = await db.select().from(exerciseAnalyses).orderBy(asc(exerciseAnalyses.exerciseId), asc(exerciseAnalyses.userId));
   const records = await db.select().from(personalRecords).orderBy(asc(personalRecords.setId), asc(personalRecords.kind));
   return {
     analyses: analyses.map(({ computedAt, ...rest }) => rest),
@@ -124,6 +131,7 @@ before(async () => {
       DATABASE_URL: url,
       BETTER_AUTH_URL: base,
       BETTER_AUTH_SECRET: "integration-test-secret-integration-test-secret",
+      INVITE_CODE: INVITE,
     },
     stdio: ["ignore", "ignore", "inherit"],
   });
@@ -142,6 +150,7 @@ before(async () => {
   });
   assert.equal(signIn.status, 200, "sign-in failed");
   cookie = signIn.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+  userId = (await signIn.json()).user.id;
 
   const list = await api<{ id: string; name: string }[]>("/api/exercises");
   bench = list.body.find((e) => e.name === "Bench press")!.id;
@@ -212,7 +221,7 @@ test("a route that fails after writing its event leaves no event (same transacti
   assert.equal(ok.status, 200);
   assert.equal(await outboxCount(), events + 1);
   const [latest] = await db.select().from(outbox).orderBy(sql`${outbox.createdAt} desc`).limit(1);
-  assert.deepEqual(latest!.payload, { exerciseIds: [bench] });
+  assert.deepEqual(latest!.payload, { userId, exerciseIds: [bench] });
 });
 
 test("editing an old set changes PRs after processing", async () => {
@@ -372,4 +381,109 @@ test("replay from scratch equals incremental processing", async () => {
   assert.ok(incremental.records.length > 0);
   await replayAll(db);
   assert.deepEqual(await snapshot(), incremental);
+});
+
+async function signUp(body: Record<string, unknown>) {
+  return fetch(`${base}/api/auth/sign-up/email`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: base },
+    body: JSON.stringify({ name: "Friend", password: "friend-password", ...body }),
+  });
+}
+
+test("sign-up needs the invite code", async () => {
+  assert.equal((await signUp({ email: "nocode@example.com" })).status, 403);
+  assert.equal((await signUp({ email: "wrong@example.com", inviteCode: "nope" })).status, 403);
+  assert.equal(await db.$count(schema.user, eq(schema.user.email, "wrong@example.com")), 0);
+});
+
+test("users only see and change their own data; shared exercises are shared", async () => {
+  const res = await signUp({ email: "friend@example.com", inviteCode: INVITE });
+  assert.equal(res.status, 200);
+  const friend = res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
+
+  // A's data, including a custom exercise.
+  const custom = await api("/api/exercises", { method: "POST", body: { name: "Zercher squat", type: "barbell" } });
+  assert.equal(custom.status, 200);
+  const mine = await session(1, bench, [[100, 5]]);
+  const weight = await api("/api/body-weights", { method: "POST", body: { weightKg: 80, measuredAt: new Date().toISOString() } });
+  assert.equal(weight.status, 200);
+  const routine = await api("/api/routines", { method: "POST", body: { name: "Mine", exercises: [{ exerciseId: bench }] } });
+  assert.equal(routine.status, 200);
+
+  // B sees shared exercises but not A's custom one, and none of A's history.
+  const exercises = await api<{ id: string }[]>("/api/exercises", { as: friend });
+  assert.ok(exercises.body.some((e) => e.id === bench));
+  assert.ok(!exercises.body.some((e) => e.id === custom.body.id));
+  for (const path of ["/api/sets", "/api/workouts", "/api/body-weights", "/api/routines"]) {
+    assert.deepEqual((await api(path, { as: friend })).body.items, [], path);
+  }
+  assert.equal((await api("/api/stats", { as: friend })).body.totals.sets, 0);
+  assert.equal((await api(`/api/exercises/${bench}`, { as: friend })).body.sets.length, 0);
+  assert.equal((await api(`/api/exercises/${bench}/last-set`, { as: friend })).body, null);
+  assert.equal((await api(`/api/exercises/${custom.body.id}`, { as: friend })).status, 404);
+  assert.equal((await api("/api/workouts/active", { as: friend })).body, null);
+
+  // B can't change A's rows, or attach to them.
+  const setId = mine.setIds[0]!;
+  const patch = { exerciseId: bench, weightKg: 1, reps: 1, performedAt: new Date().toISOString() };
+  assert.equal((await api(`/api/sets/${setId}`, { method: "PATCH", body: patch, as: friend })).status, 404);
+  assert.equal((await api(`/api/workouts/${mine.workoutId}`, { method: "PATCH", body: { notes: "x" }, as: friend })).status, 404);
+  assert.equal((await api(`/api/workouts/${mine.workoutId}`, { method: "DELETE", as: friend })).status, 404);
+  await api(`/api/sets/${setId}`, { method: "DELETE", as: friend });
+  await api(`/api/body-weights/${weight.body.id}`, { method: "DELETE", as: friend });
+  await api(`/api/routines/${routine.body.id}`, { method: "DELETE", as: friend });
+  assert.equal(await db.$count(sets, eq(sets.id, setId)), 1);
+  assert.equal(await db.$count(schema.bodyWeights, eq(schema.bodyWeights.id, weight.body.id)), 1);
+  assert.equal(await db.$count(schema.routines, eq(schema.routines.id, routine.body.id)), 1);
+  const intoA = await api("/api/sets", { method: "POST", body: { ...patch, workoutId: mine.workoutId }, as: friend });
+  assert.equal(intoA.status, 400);
+  const withCustom = await api("/api/sets", { method: "POST", body: { ...patch, exerciseId: custom.body.id }, as: friend });
+  assert.equal(withCustom.status, 400);
+  const routineWithCustom = await api("/api/routines", {
+    method: "POST",
+    body: { name: "Sneaky", exercises: [{ exerciseId: custom.body.id }] },
+    as: friend,
+  });
+  assert.equal(routineWithCustom.status, 400);
+  assert.equal((await api(`/api/routines/${routine.body.id}`, { method: "PATCH", body: { name: "x", exercises: [] }, as: friend })).status, 404);
+  const startOnA = await api("/api/workouts", { method: "POST", body: { startedAt: new Date().toISOString(), routineId: routine.body.id }, as: friend });
+  assert.equal(startOnA.status, 400);
+
+  // B can have an exercise with the same name as A's custom one, but not a shared one's name.
+  assert.equal((await api("/api/exercises", { method: "POST", body: { name: "Zercher squat", type: "barbell" }, as: friend })).status, 200);
+  assert.equal((await api("/api/exercises", { method: "POST", body: { name: "Bench press", type: "barbell" }, as: friend })).status, 409);
+
+  // Analyses of a shared exercise are per user.
+  await session(1, bench, [[20, 5]], friend);
+  await drain(db, quiet);
+  const analysis = (as?: string) => api(`/api/exercises/${bench}/analysis`, { as });
+  const [a, b] = await Promise.all([analysis(), analysis(friend)]);
+  assert.ok(Number(a.body.analysis.bestValue) > 100);
+  assert.equal(Number(b.body.analysis.bestValue), Math.round(20 * (1 + 5 / 30) * 100) / 100);
+  assert.equal(b.body.analysis.sessions, 1);
+});
+
+test("password reset: request, then sign in with the new password", async () => {
+  const requested = await fetch(`${base}/api/auth/request-password-reset`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: base },
+    body: JSON.stringify({ email: "friend@example.com", redirectTo: "/reset-password" }),
+  });
+  assert.equal(requested.status, 200);
+  const [row] = await db.select().from(schema.verification).where(sql`${schema.verification.identifier} like 'reset-password:%'`);
+  const token = row!.identifier.slice("reset-password:".length);
+
+  const reset = await fetch(`${base}/api/auth/reset-password`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: base },
+    body: JSON.stringify({ token, newPassword: "a-new-password" }),
+  });
+  assert.equal(reset.status, 200);
+  const signIn = await fetch(`${base}/api/auth/sign-in/email`, {
+    method: "POST",
+    headers: { "content-type": "application/json", origin: base },
+    body: JSON.stringify({ email: "friend@example.com", password: "a-new-password" }),
+  });
+  assert.equal(signIn.status, 200);
 });

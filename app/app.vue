@@ -8,7 +8,7 @@ const tabs = [
   { to: "/stats", label: "Stats" },
 ];
 
-const showTabs = computed(() => route.path !== "/login");
+const showTabs = computed(() => !["/login", "/forgot-password", "/reset-password"].includes(route.path));
 
 // Drill-down pages (an exercise) belong to whichever tab they were opened from.
 const lastTab = useState("last-tab", () => "/");

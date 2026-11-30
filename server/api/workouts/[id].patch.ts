@@ -1,14 +1,14 @@
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
   const id = getRouterParam(event, "id");
   if (!isUuid(id)) {
     throw createError({ statusCode: 400, statusMessage: "Invalid workout id" });
   }
 
   const input = parseUpdateWorkoutInput(await readBody(event));
-  const [existing] = await db.select().from(workouts).where(eq(workouts.id, id));
+  const [existing] = await db.select().from(workouts).where(and(eq(workouts.id, id), eq(workouts.userId, user.id)));
   if (!existing) throw createError({ statusCode: 404, statusMessage: "Workout not found" });
 
   const { deltaMs, startedAt, endedAt } = shiftSession(
@@ -50,7 +50,7 @@ export default defineEventHandler(async (event) => {
       await enqueue(tx, "workout_finished", { workoutId: id });
     } else if (deltaMs && existing.endedAt) {
       // Moving a finished session reorders history, which can move records and targets.
-      await enqueueHistoryChanged(tx, await workoutExerciseIds(tx, id));
+      await enqueueHistoryChanged(tx, user.id, await workoutExerciseIds(tx, id));
     }
     const [row] = await tx.update(workouts).set(update).where(eq(workouts.id, id)).returning();
     return row;

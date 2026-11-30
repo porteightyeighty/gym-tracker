@@ -1,7 +1,7 @@
-import { desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 
 export default defineEventHandler(async (event) => {
-  await requireSession(event);
+  const { user } = await requireSession(event);
   const query = getQuery(event);
   const limit = Math.min(Math.max(Math.trunc(Number(query.limit)) || 20, 1), 100);
   const offset = Math.max(Math.trunc(Number(query.offset)) || 0, 0);
@@ -35,7 +35,7 @@ export default defineEventHandler(async (event) => {
     .from(sets)
     .innerJoin(exercises, eq(sets.exerciseId, exercises.id))
     .leftJoin(workouts, eq(sets.workoutId, workouts.id))
-    .where(workoutId ? eq(sets.workoutId, workoutId) : undefined)
+    .where(and(eq(sets.userId, user.id), workoutId ? eq(sets.workoutId, workoutId) : undefined))
     .orderBy(desc(sets.performedAt), desc(sets.createdAt))
     .limit(limit + 1)
     .offset(offset);
